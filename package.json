@@ -1,0 +1,26 @@
+{
+  "name": "@kaczev/dsh-session-reader",
+  "version": "1.0.0",
+  "description": "Read user and assistant messages from a DeepSeek Harness session.",
+  "license": "MIT",
+  "author": "Kaczev",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kaczev/dsh-session-reader.git"
+  },
+  "homepage": "https://github.com/Kaczev/dsh-session-reader#readme",
+  "bugs": {
+    "url": "https://github.com/Kaczev/dsh-session-reader/issues"
+  },
+  "publishConfig": { "access": "public" },
+  "engines": { "dsh": "^0.2.2-rc.5" },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.webp"
+  },
+  "files": ["index.js", "transcript.js", "cordis.patch.yml", "locale/*.json", "icon.webp"],
+  "scripts": { "test": "node --test" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

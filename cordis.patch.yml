@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-session-reader
+      name: '@kaczev/dsh-session-reader'
+      config: {}
