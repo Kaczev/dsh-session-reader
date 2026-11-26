@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
 import { apply, inject } from '../index.js'
-import { PAGE_BYTES, parseRequest, readPage } from '../transcript.js'
+import { PAGE_BYTES, PAGE_MESSAGES, parseRequest, readPage } from '../transcript.js'
 
 const id = 'session-fixture'
 const block = text => ({ type: 'text', text })
@@ -14,14 +14,23 @@ const assistant = (seq, ...content) => ({
 })
 const page = (events, before) => readPage(events, parseRequest({ session_id: id, before }))
 
+test('uses a 50 KiB body budget and a 200-message page limit', () => {
+  assert.equal(PAGE_BYTES, 50 * 1024)
+  assert.equal(PAGE_MESSAGES, 200)
+  const text = 'a'.repeat(PAGE_BYTES)
+  assert.deepEqual(page([user(0, text)]), {
+    session_id: id, messages: [{ seq: 0, role: 'user', text }], before: null,
+  })
+})
+
 test('pages from the end, orders each page chronologically, and ignores later appends on continuation', () => {
-  const events = Array.from({ length: 45 }, (_, seq) => user(seq, String(seq)))
+  const events = Array.from({ length: 405 }, (_, seq) => user(seq, String(seq)))
   const latest = page(events)
-  assert.deepEqual(latest.messages.map(m => m.seq), Array.from({ length: 20 }, (_, i) => i + 25))
+  assert.deepEqual(latest.messages.map(m => m.seq), Array.from({ length: 200 }, (_, i) => i + 205))
   const earlier = page(events, latest.before)
-  events.push(user(45, 'new arrival'))
+  events.push(user(405, 'new arrival'))
   assert.deepEqual(page(events, latest.before), earlier)
-  assert.deepEqual(earlier.messages.map(m => m.seq), Array.from({ length: 20 }, (_, i) => i + 5))
+  assert.deepEqual(earlier.messages.map(m => m.seq), Array.from({ length: 200 }, (_, i) => i + 5))
   const oldest = page(events, earlier.before)
   assert.deepEqual(oldest.messages.map(m => m.seq), [0, 1, 2, 3, 4])
   assert.equal(oldest.before, null)
@@ -43,7 +52,7 @@ test('returns only original user and assistant text', () => {
 })
 
 test('reassembles oversized text without splitting emoji or exceeding the byte budget', () => {
-  const text = 'a汉🙂'.repeat(3200)
+  const text = 'a汉🙂'.repeat(Math.ceil(PAGE_BYTES / 8) + 1)
   const events = [user(0, 'old'), assistant(1, block(text)), user(2, 'new')]
   const pages = []
   let next
@@ -66,7 +75,7 @@ test('reassembles oversized text without splitting emoji or exceeding the byte b
 })
 
 test('treats empty and whitespace-only cursors like omission', () => {
-  const events = Array.from({ length: 21 }, (_, seq) => user(seq, String(seq)))
+  const events = Array.from({ length: PAGE_MESSAGES + 1 }, (_, seq) => user(seq, String(seq)))
   const latest = page(events)
   assert.ok(latest.before)
   assert.deepEqual(page(events, ''), latest)
@@ -74,7 +83,7 @@ test('treats empty and whitespace-only cursors like omission', () => {
 })
 
 test('rejects invalid IDs, malformed cursors, wrong sessions and invalid cursor positions', () => {
-  const events = Array.from({ length: 21 }, (_, seq) => user(seq, '🙂'))
+  const events = Array.from({ length: PAGE_MESSAGES + 1 }, (_, seq) => user(seq, '🙂'))
   const { before } = page(events)
   assert.throws(() => parseRequest({ session_id: '../other' }), /Invalid session_id/)
   assert.throws(() => page(events, '*'), /Invalid before cursor/)

@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 
-export const PAGE_BYTES = 6000
-export const PAGE_MESSAGES = 20
+export const PAGE_BYTES = 50 * 1024
+export const PAGE_MESSAGES = 200
 const SESSION_ID = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}$/u
 
 export function parseRequest(args) {
