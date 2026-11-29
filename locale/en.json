@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session reader",
-    "description": "Read the user and assistant text of a session by ID. Start with the latest page and use its cursor to go back. Tool calls, tool results, and private reasoning are omitted."
+    "description": "Read a session’s recent conversation and tool activity, search within the session, or inspect a record by sequence number."
   }
 }

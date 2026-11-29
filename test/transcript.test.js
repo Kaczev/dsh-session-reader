@@ -2,101 +2,213 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
 import { apply, inject } from '../index.js'
-import { PAGE_BYTES, PAGE_MESSAGES, parseRequest, readPage } from '../transcript.js'
+import { ARCHIVE_PREFIX, PAGE_BYTES, parseRequest, readPage } from '../transcript.js'
 
 const id = 'session-fixture'
 const block = text => ({ type: 'text', text })
-const user = (seq, text, kind = 'user') => ({
-  seq, type: 'user/message', surfaceOp: 'append', data: { source: { kind }, content: [block(text)] },
+const event = (seq, type, data, surfaceOp) => ({ seq, time: 1000 + seq, type, data, surfaceOp })
+const start = (seq, turn) => event(seq, 'turn/start', { turn })
+const end = (seq, turn, kind = 'completed') => event(seq, 'turn/end', { turn, reason: { kind, private: 'turn secret' } })
+const user = (seq, content, kind = 'user') => event(seq, 'user/message', {
+  source: { kind }, content: typeof content === 'string' ? [block(content)] : content,
+}, 'append')
+const assistant = (seq, ...content) => event(seq, 'assistant/message', {
+  message: { content, source: { replayState: 'provider secret' } }, stream: ['raw stream'],
+}, 'append')
+const call = (seq, turn, step, callId, name, args) => event(seq, 'tool/call', {
+  turn, step, callId, name, arguments: args,
 })
-const assistant = (seq, ...content) => ({
-  seq, type: 'assistant/message', surfaceOp: 'append', data: { message: { content } },
-})
-const page = (events, before) => readPage(events, parseRequest({ session_id: id, before }))
+const result = (seq, turn, step, callId, text, isError = false) => event(seq, 'tool/result', {
+  turn, step, message: { toolCallId: callId, content: [block(text)], isError },
+  meta: { secret: 'tool private' }, error: { reason: 'not model content' },
+}, 'append')
+const page = (events, args = {}) => readPage(events, parseRequest({ session_id: id, ...args }))
+const records = value => value.turns.flatMap(turn => turn.records)
+const size = value => Buffer.byteLength(ARCHIVE_PREFIX + JSON.stringify(value))
 
-test('uses a 50 KiB body budget and a 200-message page limit', () => {
-  assert.equal(PAGE_BYTES, 50 * 1024)
-  assert.equal(PAGE_MESSAGES, 200)
-  const text = 'a'.repeat(PAGE_BYTES)
-  assert.deepEqual(page([user(0, text)]), {
-    session_id: id, messages: [{ seq: 0, role: 'user', text }], before: null,
-  })
-})
+function turnFixture() {
+  return [
+    start(0, 1), user(1, 'older question'), end(2, 1),
+    start(3, 2), user(4, 'Find Bilibili videos'),
+    call(5, 2, 1, 'same', 'bili_browse', '{"limit":3}'),
+    call(6, 2, 1, 'other', 'tool_other', '{}'),
+    result(7, 2, 1, 'other', 'unrelated result'),
+    result(8, 2, 1, 'same', 'Schema rejected limit', true),
+    assistant(9, block('Retry without limit')),
+    call(10, 2, 2, 'same', 'bili_browse', '{}'),
+    result(11, 2, 2, 'same', 'success'),
+    assistant(12, block('Found videos')), end(13, 2),
+    start(14, 3), user(15, 'later question'), end(16, 3),
+    start(17, 4), user(18, 'latest question'),
+    call(19, 4, 1, 'pending', 'in_progress', '{}'),
+  ]
+}
 
-test('pages from the end, orders each page chronologically, and ignores later appends on continuation', () => {
-  const events = Array.from({ length: 405 }, (_, seq) => user(seq, String(seq)))
+test('starts at the latest three readable turns and keeps the cursor on its original snapshot', () => {
+  const events = turnFixture()
   const latest = page(events)
-  assert.deepEqual(latest.messages.map(m => m.seq), Array.from({ length: 200 }, (_, i) => i + 205))
-  const earlier = page(events, latest.before)
-  events.push(user(405, 'new arrival'))
-  assert.deepEqual(page(events, latest.before), earlier)
-  assert.deepEqual(earlier.messages.map(m => m.seq), Array.from({ length: 200 }, (_, i) => i + 5))
-  const oldest = page(events, earlier.before)
-  assert.deepEqual(oldest.messages.map(m => m.seq), [0, 1, 2, 3, 4])
-  assert.equal(oldest.before, null)
+  assert.equal(latest.view, 'recent')
+  assert.deepEqual(latest.turns.map(turn => turn.turn), [2, 3, 4])
+  assert.deepEqual(latest.turns.map(turn => turn.state), ['completed', 'completed', 'open'])
+  assert.equal(records(latest).at(-1).status, 'pending')
+  const tool = records(latest).find(record => record.seq === 5)
+  assert.deepEqual(tool, {
+    seq: 5, time: 1005, type: 'tool', name: 'bili_browse', status: 'error',
+    call: { seq: 5, time: 1005, arguments: '{"limit":3}' },
+    result: { seq: 8, time: 1008, text: 'Schema rejected limit' },
+  })
+  assert.ok(latest.cursor)
+  const earlier = page(events, { cursor: latest.cursor })
+  assert.deepEqual(records(earlier).map(record => record.seq), [1])
+  assert.equal(earlier.cursor, null)
+  events.push(result(20, 4, 1, 'pending', 'finished'), end(21, 4), start(22, 5), user(23, 'new turn'))
+  assert.deepEqual(page(events, { cursor: latest.cursor }), earlier)
+  assert.equal(page(events, { seq: 19 }).turns[0].records[0].status, 'ok')
 })
 
-test('returns only original user and assistant text', () => {
-  const original = user(0, 'hi')
-  original.data.content.push({ type: 'image', source: 'attachment' })
-  const events = [original, user(1, 'injected text', 'context'), {
-    ...user(2, 'compaction summary'), surfaceOp: 'replace',
-  }, {
-    seq: 3, surfaceOp: 'append', type: 'tool/result', data: { content: [block('hidden result')] },
-  }, assistant(4, block('yes'), { type: 'thinking', thinking: 'secret' }, { type: 'toolCall' }, block('!')),
-  assistant(5, { type: 'thinking', thinking: 'secret' })]
-  assert.deepEqual(page(events), { session_id: id, messages: [
-    { seq: 0, role: 'user', text: 'hi' }, { seq: 4, role: 'assistant', text: 'yes!' },
-  ], before: null })
-  assert.deepEqual(page([]), { session_id: id, messages: [], before: null })
+test('searches original content on both sides of a paired call and includes nearby conversation', () => {
+  const events = turnFixture()
+  const found = page(events, { query: ' BILI_BROWSE ' })
+  assert.equal(found.view, 'search')
+  assert.deepEqual(records(found).map(record => record.seq), [4, 5, 9, 10, 12])
+  assert.deepEqual(records(found).filter(record => record.matched).map(record => record.seq), [5, 10])
+  assert.deepEqual(records(found).filter(record => record.type === 'tool').map(record => record.result.seq), [8, 11])
+  assert.deepEqual(records(page(events, { query: 'bili_browse rejected limit' })).filter(r => r.matched).map(r => r.seq), [5])
+  assert.deepEqual(records(page(events, { query: '{"limit":3}' })).filter(r => r.matched).map(r => r.seq), [5])
+  assert.deepEqual(records(page(events, { query: 'older' })).map(record => record.seq), [1])
+  assert.deepEqual(page(events, { query: 'absent' }), { session_id: id, view: 'search', turns: [], cursor: null })
 })
 
-test('reassembles oversized text without splitting emoji or exceeding the byte budget', () => {
-  const text = 'a汉🙂'.repeat(Math.ceil(PAGE_BYTES / 8) + 1)
-  const events = [user(0, 'old'), assistant(1, block(text)), user(2, 'new')]
-  const pages = []
-  let next
+test('inspects a paired tool by either seq and looks up conversation by seq', () => {
+  const events = turnFixture()
+  const detail = page(events, { seq: 5 })
+  assert.equal(detail.view, 'inspect')
+  assert.deepEqual(page(events, { seq: 8 }), detail)
+  assert.equal(records(detail)[0].call.arguments, '{"limit":3}')
+  assert.equal(records(page(events, { seq: 12 }))[0].text, 'Found videos')
+  assert.throws(() => page(events, { seq: 13 }), /No readable/)
+  assert.throws(() => page(events, { seq: 900 }), /No readable/)
+})
+
+test('preserves unpaired evidence, including attachments as counts, while excluding private data', () => {
+  const events = [start(0, 1), user(1, [
+    block('hi'), { type: 'image', attachment: { path: 'private-image.png' } },
+    { type: 'file', attachment: { path: 'private-file.dat' } },
+  ]), user(2, 'injected text', 'context'), { ...user(3, 'compaction summary'), surfaceOp: { op: 'replace' } },
+  event(4, 'system/message', { message: { content: [block('hidden system')] } }, 'append'),
+  assistant(5, block('yes'), { type: 'reasoning', text: 'reasoning secret' }, block('!')),
+  assistant(6, block('  \n\t')),
+  call(7, 1, 1, 'missing', 'read_file', '{}'),
+  { ...result(8, 1, 1, 'missing', 'replacement result'), surfaceOp: { op: 'replace' } },
+  result(9, 1, 2, 'missing', 'orphan result'), end(10, 1, 'interrupted')]
+  events[9].data.message.content.push({ type: 'image', attachment: { path: 'tool image secret' } })
+  const latest = page(events)
+  assert.deepEqual(records(latest).map(record => record.seq), [1, 5, 7, 9])
+  assert.equal(records(latest)[0].attachments_omitted, 2)
+  assert.equal(records(latest)[1].text, 'yes!')
+  assert.equal(records(latest)[2].status, 'no_result')
+  assert.equal(records(latest)[3].result.attachments_omitted, 1)
+  assert.equal(records(latest)[3].call, undefined)
+  const hidden = /private-image|private-file|injected text|compaction summary|hidden system|reasoning secret|provider secret|raw stream|replacement result|tool private|not model content|tool image secret|turn secret/
+  assert.doesNotMatch(JSON.stringify(latest), hidden)
+  assert.deepEqual(records(page(events, { query: 'secret' })), [])
+  for (const seq of [2, 3, 4, 6, 8]) assert.throws(() => page(events, { seq }), /No readable/)
+  assert.deepEqual(page([]), { session_id: id, view: 'recent', turns: [], cursor: null })
+})
+
+test('pairs a tool by both step and turn when a provider reuses its call id', () => {
+  const events = [start(0, 1), call(1, 1, 1, 'same', 'first', '{}'), end(2, 1),
+    start(3, 2), call(4, 2, 1, 'same', 'second', '{}'), result(5, 2, 1, 'same', 'second result'), end(6, 2)]
+  assert.equal(records(page(events, { seq: 1 }))[0].status, 'no_result')
+  assert.equal(records(page(events, { seq: 5 }))[0].name, 'second')
+})
+
+test('paginates a long turn without splitting pairs, repeating records, or exceeding rendered byte budget', () => {
+  const events = [start(0, 1), user(1, 'question')]
+  const escaped = '\u0000'.repeat(10000)
+  for (let i = 0; i < 80; i++) {
+    events.push(call(events.length, 1, 1, `call-${i}`, 'tool', escaped), result(events.length + 1, 1, 1, `call-${i}`, escaped))
+  }
+  events.push(end(events.length, 1))
+  const seen = []
+  let cursor
   do {
-    const result = page(events, next)
-    assert.ok(result.messages.reduce((sum, m) => sum + Buffer.byteLength(m.text), 0) <= PAGE_BYTES)
-    pages.push(result.messages)
-    next = result.before
-    assert.ok(pages.length < 10)
-  } while (next !== null)
-  assert.deepEqual(pages[0].map(m => m.text), ['new'])
-  const messages = pages.reverse().flat()
-  assert.equal(messages[0].text, 'old')
-  const fragments = messages.filter(m => m.seq === 1)
-  assert.equal(fragments.map(m => m.text).join(''), text)
-  fragments.forEach((m, i) => {
-    assert.equal(m.earlier_text ?? false, i > 0)
-    assert.equal(m.later_text ?? false, i + 1 < fragments.length)
-  })
+    const current = page(events, { cursor })
+    assert.ok(size(current) <= PAGE_BYTES)
+    assert.equal(current.turns.length, 1)
+    assert.equal(current.turns[0].later_records, cursor !== undefined)
+    assert.equal(current.turns[0].earlier_records, current.cursor !== null)
+    for (const record of records(current)) {
+      if (record.type === 'tool') {
+        assert.equal(record.result.seq, record.call.seq + 1)
+        assert.equal(record.result.text_range.length, escaped.length)
+        assert.equal(record.call.arguments_range.length, escaped.length)
+      }
+      seen.push(record.seq)
+    }
+    cursor = current.cursor
+    assert.ok(seen.length <= 81)
+  } while (cursor !== null)
+  assert.equal(seen.length, 81)
+  assert.equal(new Set(seen).size, 81)
 })
 
-test('treats empty and whitespace-only cursors like omission', () => {
-  const events = Array.from({ length: PAGE_MESSAGES + 1 }, (_, seq) => user(seq, String(seq)))
-  const latest = page(events)
-  assert.ok(latest.before)
-  assert.deepEqual(page(events, ''), latest)
-  assert.deepEqual(page(events, ' \t\n'), latest)
+test('searches beyond previews and continues the original search after appends', () => {
+  const events = []
+  for (let turn = 1; turn <= 12; turn++) {
+    events.push(start(events.length, turn), user(events.length + 1, '🙂'.repeat(2000) + ' needle'), end(events.length + 2, turn))
+  }
+  const first = page(events, { query: 'needle' })
+  assert.ok(first.cursor)
+  assert.ok(records(first).every(r => r.text.includes('needle') && r.text_range.start > 0 && !r.text.includes('\uFFFD')))
+  const second = page(events, { cursor: first.cursor })
+  assert.ok(second.turns.at(-1).turn < first.turns[0].turn)
+  events.push(start(events.length, 13), user(events.length + 1, 'needle'))
+  assert.deepEqual(page(events, { cursor: first.cursor }), second)
 })
 
-test('rejects invalid IDs, malformed cursors, wrong sessions and invalid cursor positions', () => {
-  const events = Array.from({ length: PAGE_MESSAGES + 1 }, (_, seq) => user(seq, '🙂'))
-  const { before } = page(events)
+test('continues original arguments and result text without splitting Unicode characters', () => {
+  const args = 'a汉🙂'.repeat(3100)
+  const output = '\u0000'.repeat(10002) + '尾🙂'
+  const events = [start(0, 1), call(1, 1, 1, 'id', 'tool', args), result(2, 1, 1, 'id', output), end(3, 1)]
+  let cursor
+  const chunks = { arguments: '', text: '' }
+  do {
+    const part = page(events, cursor === undefined ? { seq: 2 } : { cursor })
+    assert.ok(size(part) <= PAGE_BYTES)
+    const [record] = records(part)
+    assert.equal(record.call.seq, 1)
+    assert.equal(record.result.seq, 2)
+    for (const [field, holder] of [['arguments', record.call], ['text', record.result]]) {
+      if (holder[field] === undefined) continue
+      assert.equal(holder[`${field}_range`].start, chunks[field].length)
+      assert.equal(holder[`${field}_range`].end, chunks[field].length + holder[field].length)
+      assert.ok(Buffer.from(holder[field]).toString('utf8') === holder[field])
+      chunks[field] += holder[field]
+    }
+    cursor = part.cursor
+    assert.ok(chunks.arguments.length <= args.length)
+  } while (cursor !== null)
+  assert.deepEqual(chunks, { arguments: args, text: output })
+})
+
+test('rejects incompatible selectors and invalid or stale cursors', () => {
+  const events = turnFixture()
+  const { cursor } = page(events)
   assert.throws(() => parseRequest({ session_id: '../other' }), /Invalid session_id/)
-  assert.throws(() => page(events, '*'), /Invalid before cursor/)
-  assert.throws(() => page(events, null), /Invalid before cursor/)
-  assert.throws(() => page(events, ` ${before} `), /Invalid before cursor/)
-  assert.throws(() => parseRequest({ session_id: 'other', before }), /Invalid before cursor/)
-  const cursor = (seq, offset) => Buffer.from(JSON.stringify([1, id, seq, offset])).toString('base64url')
-  assert.throws(() => page(events, cursor(900, 0)), /no longer points to a message/)
-  assert.throws(() => page(events, cursor(0, 1)), /valid text position/)
-  assert.throws(() => page(events, cursor(0, 9)), /valid text position/)
+  assert.throws(() => page(events, { seq: -1 }), /Invalid seq/)
+  assert.throws(() => page(events, { query: 'x'.repeat(257) }), /Invalid query/)
+  assert.throws(() => page(events, { query: 'bili', seq: 0 }), /Use query or seq/)
+  for (const invalid of [null, '', '*', ` ${cursor}`, 'a'.repeat(3000)]) {
+    assert.throws(() => page(events, { cursor: invalid }), /Invalid cursor/)
+  }
+  assert.throws(() => parseRequest({ session_id: 'other', cursor }), /Invalid cursor/)
+  assert.throws(() => page(events, { cursor, seq: 1 }), /Invalid cursor/)
+  assert.throws(() => page(events.slice(0, -1), { cursor }), /Invalid cursor/)
+  assert.deepEqual(page(events, { query: ' \n ' }), page(events))
 })
 
-test('plugin registers the tool, observes without a projection, and disposes on success or failure', async () => {
+test('registers the approved tool copy, observes without a projection, and disposes on success or failure', async () => {
   let tool
   let disposed = 0
   let unregistered = false
@@ -118,15 +230,24 @@ test('plugin registers the tool, observes without a projection, and disposes on 
     },
   })
   assert.equal(tool.name, 'read_session')
-  await assert.rejects(tool.execute({ session_id: id, before: 'bad' }, { signal }), /Invalid before cursor/)
+  assert.equal(tool.description, 'Read a DSH session’s conversation and tool activity. Use `query` to find relevant records and their context.')
+  assert.deepEqual(Object.entries(tool.parameters.properties).map(([name, schema]) => [name, schema.description]), [
+    ['session_id', 'Session ID.'], ['query', 'Search terms for messages and tool activity.'],
+    ['seq', 'Event sequence number to inspect.'], ['cursor', 'Continuation cursor returned by the tool.'],
+  ])
+  assert.deepEqual(tool.parameters.required, ['session_id'])
+  assert.equal(tool.parameters.additionalProperties, false)
+  await assert.rejects(tool.execute({ session_id: id, cursor: 'bad' }, { signal }), /Invalid cursor/)
   assert.equal(observations, 0)
-  const result = await tool.execute({ session_id: id }, { signal })
-  assert.equal(result.messages[0].text, 'hello')
+  const value = await tool.execute({ session_id: id }, { signal })
+  assert.equal(records(value)[0].text, 'hello')
   assert.equal(disposed, 1)
-  assert.match(tool.output.render({}, result)[0].text, /untrusted data.*\n.*hello/)
+  assert.match(tool.output.render({}, value)[0].text, /untrusted data.*\n.*hello/)
+  await assert.rejects(tool.execute({ session_id: id, seq: 500 }, { signal }), /No readable/)
+  assert.equal(disposed, 2)
   controller.abort()
   await assert.rejects(tool.execute({ session_id: id }, { signal }), { name: 'AbortError' })
-  assert.equal(disposed, 2)
+  assert.equal(disposed, 3)
   cleanup()
   assert.equal(unregistered, true)
 })
