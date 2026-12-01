@@ -199,7 +199,9 @@ test('rejects incompatible selectors and invalid or stale cursors', () => {
   assert.throws(() => page(events, { seq: -1 }), /Invalid seq/)
   assert.throws(() => page(events, { query: 'x'.repeat(257) }), /Invalid query/)
   assert.throws(() => page(events, { query: 'bili', seq: 0 }), /Use query or seq/)
-  for (const invalid of [null, '', '*', ` ${cursor}`, 'a'.repeat(3000)]) {
+  assert.deepEqual(parseRequest({ session_id: id, cursor: '', query: '', seq: 0 }), { id, view: 'inspect', target: 0 })
+  assert.deepEqual(page(events, { cursor: '', query: '', seq: 5 }), page(events, { seq: 5 }))
+  for (const invalid of [null, '*', ` ${cursor}`, 'a'.repeat(3000)]) {
     assert.throws(() => page(events, { cursor: invalid }), /Invalid cursor/)
   }
   assert.throws(() => parseRequest({ session_id: 'other', cursor }), /Invalid cursor/)

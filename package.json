@@ -1,6 +1,6 @@
 {
   "name": "@kaczev/dsh-session-reader",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Read conversation and tool activity from a DeepSeek Harness session.",
   "license": "MIT",
   "author": "Kaczev",

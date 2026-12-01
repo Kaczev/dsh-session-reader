@@ -20,7 +20,7 @@ export function parseRequest({ session_id: id, query, seq, cursor }) {
   if (query !== undefined && !isQuery(query)) throw new Error('Invalid query. Use at most 256 characters.')
   if (seq !== undefined && !isOffset(seq)) throw new Error('Invalid seq.')
   if (query !== undefined && seq !== undefined) throw new Error('Use query or seq for a lookup.')
-  if (cursor === undefined) {
+  if (cursor === undefined || cursor === '') {
     if (query !== undefined) return { id, view: 'search', target: query }
     if (seq !== undefined) return { id, view: 'inspect', target: seq }
     return { id, view: 'recent', target: null }
