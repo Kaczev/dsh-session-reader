@@ -2,7 +2,7 @@
 
 DeepSeek Harness 的 Host 插件。代理可以用只读工具 `read_session` 查看当前配置档里指定会话的对话和工具执行记录。
 
-在插件页面添加 `@kaczev/dsh-session-reader` 即可安装。它要求 DeepSeek Harness `^0.2.2-rc.5`。
+在插件页面添加 `@kaczev/dsh-session-reader` 即可安装。它要求 DeepSeek Harness `>=0.3.0-rc.1`，不设版本上限。
 
 ## 怎么读
 
