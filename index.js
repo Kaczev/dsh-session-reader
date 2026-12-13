@@ -1,7 +1,7 @@
-import { ARCHIVE_PREFIX, parseRequest, readPage } from './transcript.js'
+import { parseRequest, readPage, renderPage } from './transcript.js'
 
 export const name = 'dsh-session-reader'
-export const inject = ['tools', 'sessionQuery']
+export const inject = ['tools', 'sessionQuery', 'systemPrompt']
 
 const integer = { type: 'integer' }
 const string = { type: 'string' }
@@ -26,30 +26,33 @@ const turn = object({
   turn: { oneOf: [integer, nil] },
   start_seq: integer,
   state: string,
-  earlier_records: boolean,
-  later_records: boolean,
   records: { type: 'array', items: record },
-}, ['turn', 'start_seq', 'state', 'earlier_records', 'later_records', 'records'])
+}, ['turn', 'start_seq', 'state', 'records'])
 
 export function apply(ctx) {
+  ctx.effect(() => ctx.systemPrompt.section({
+    name,
+    order: 500,
+    text: "read_session retrieves conversation and tool activity from another session. Use it when the current request depends on that session's context.",
+  }))
   ctx.effect(() => ctx.tools.register({
     name: 'read_session',
-    description: 'Read a DSH session’s conversation and tool activity. Use `query` to find relevant records and their context.',
+    description: 'Pass a session ID for a conversation overview, add a query for relevant passages, or specify an event number for detail. Pass a returned cursor alone to continue.',
     parameters: object({
-      session_id: { type: 'string', description: 'Session ID.' },
-      query: { type: 'string', description: 'Search terms for messages and tool activity.' },
-      seq: { type: 'integer', description: 'Event sequence number to inspect.' },
-      cursor: { type: 'string', description: 'Continuation cursor returned by the tool.' },
-    }, ['session_id']),
+      session_id: { type: 'string', description: 'The session to read.' },
+      query: { type: 'string', maxLength: 256, description: 'Terms identifying the information to find.' },
+      seq: { type: 'integer', minimum: 0, description: 'The event number to inspect.' },
+      cursor: { type: 'string', description: 'The continuation position from a previous result.' },
+    }, []),
     output: {
       schema: object({
         session_id: string,
-        view: { type: 'string', enum: ['recent', 'search', 'inspect'] },
+        view: { type: 'string', enum: ['overview', 'search', 'inspect'] },
         turns: { type: 'array', items: turn },
         cursor: { oneOf: [string, nil] },
       }, ['session_id', 'view', 'turns', 'cursor']),
       render(_args, value) {
-        return [{ type: 'text', text: ARCHIVE_PREFIX + JSON.stringify(value) }]
+        return [{ type: 'text', text: renderPage(value) }]
       },
     },
     isConcurrencySafe: () => true,

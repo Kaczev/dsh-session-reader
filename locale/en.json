@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session reader",
-    "description": "Read a session’s recent conversation and tool activity, search within the session, or inspect a record by sequence number."
+    "description": "Read a conversation overview, search messages and tool activity, or inspect a record by event number."
   }
 }
