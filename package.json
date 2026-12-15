@@ -1,7 +1,7 @@
 {
   "name": "@kaczev/dsh-session-reader",
-  "version": "3.0.0",
-  "description": "Read conversation and tool activity from a DeepSeek Harness session.",
+  "version": "3.1.0",
+  "description": "Find and read conversations and tool activity across DeepSeek Harness projects in the current profile.",
   "license": "MIT",
   "author": "Kaczev",
   "type": "module",
@@ -20,7 +20,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.webp"
   },
-  "files": ["index.js", "transcript.js", "cordis.patch.yml", "locale/*.json", "icon.webp"],
-  "scripts": { "test": "node --test" },
+  "files": ["index.js", "transcript.js", "discovery.js", "cordis.patch.yml", "locale/*.json", "icon.webp"],
+  "scripts": { "test": "node --test", "prepublishOnly": "npm test" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

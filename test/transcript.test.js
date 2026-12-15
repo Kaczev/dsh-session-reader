@@ -102,16 +102,21 @@ test('searches original content on both sides of a paired call and includes near
   assert.deepEqual(page(events, { query: 'absent' }), { session_id: id, view: 'search', turns: [], cursor: null })
 })
 
-test('ranks real invocations and direct text before quoted logs and matches across a tool pair', () => {
+test('searches tool pairs without re-indexing reader output and keeps explicit access', () => {
   const events = [start(0, 1), call(1, 1, 1, 'a', 'read_session', '{}'),
     result(2, 1, 1, 'a', 'focus_equate pwsh npm test intake'),
     call(3, 1, 2, 'b', 'pwsh', '{"command":"git diff"}'), result(4, 1, 2, 'b', 'npm test intake'),
     user(5, 'focus_equate'), call(6, 1, 3, 'c', 'pwsh', '{"command":"npm test"}'),
     result(7, 1, 3, 'c', 'intake passed'), call(8, 1, 4, 'd', 'focus_equate', '{}'),
-    call(9, 1, 5, 'e', 'focus_equate', '{}')]
+    call(9, 1, 5, 'e', 'focus_equate', '{}'), call(10, 1, 6, 'f', 'find_sessions', '{"query":"focus_equate"}'),
+    result(11, 1, 6, 'f', 'pwsh npm test intake')]
   const hits = query => records(page(events, { query })).filter(r => r.matched).map(r => r.seq)
-  assert.deepEqual(hits('focus_equate'), [8, 9, 5, 1])
-  assert.deepEqual(hits('pwsh npm test intake'), [6, 3, 1])
+  assert.deepEqual(hits('focus_equate'), [8, 9, 5])
+  assert.deepEqual(hits('pwsh npm test intake'), [6, 3])
+  assert.deepEqual(hits('find_sessions'), [10])
+  assert.deepEqual(hits('read_session'), [1])
+  assert.equal(records(page(events, { seq: 11 }))[0].result.text, 'pwsh npm test intake')
+  assert.doesNotMatch(renderPage(page(events)), /read_session|find_sessions/)
 })
 
 test('inspects a paired tool by either seq and looks up conversation by seq', () => {
@@ -265,9 +270,8 @@ test('rejects incompatible selectors and invalid or stale cursors', () => {
 })
 
 test('registers the approved tool copy, observes without a projection, and disposes on success or failure', async () => {
-  let tool
+  const tools = new Map()
   let disposed = 0
-  let unregistered = false
   let observations = 0
   const cleanup = []
   let section
@@ -277,7 +281,7 @@ test('registers the approved tool copy, observes without a projection, and dispo
   apply({
     effect(start) { cleanup.push(start()) },
     systemPrompt: { section(value) { section = value; return () => { section = null } } },
-    tools: { register(definition) { tool = definition; return () => { unregistered = true } } },
+    tools: { register(definition) { tools.set(definition.name, definition); return () => tools.delete(definition.name) } },
     sessionQuery: {
       async observeSession(target, options) {
         assert.equal(target, id)
@@ -287,16 +291,22 @@ test('registers the approved tool copy, observes without a projection, and dispo
       },
     },
   })
-  assert.equal(tool.name, 'read_session')
-  assert.equal(section.text, "read_session retrieves conversation and tool activity from another session. Use it when the current request depends on that session's context.")
-  assert.equal(tool.description, 'Pass a session ID for a conversation overview, add a query for relevant passages, or specify an event number for detail. Pass a returned cursor alone to continue.')
+  const tool = tools.get('read_session')
+  const finder = tools.get('find_sessions')
+  assert.equal(section.text, 'read_session and find_sessions retrieve conversation history and tool activity. Use them when the current request depends on earlier details missing from your context.')
+  assert.equal(tool.description, 'Read an overview, search for relevant passages, or inspect a single record.')
   assert.deepEqual(Object.entries(tool.parameters.properties).map(([name, schema]) => [name, schema.description]), [
-    ['session_id', 'The session to read.'], ['query', 'Terms identifying the information to find.'],
-    ['seq', 'The event number to inspect.'], ['cursor', 'The continuation position from a previous result.'],
+    ['session_id', 'Session ID. Defaults to the current session.'], ['query', 'Search terms. Mutually exclusive with seq.'],
+    ['seq', 'Event number to inspect.'], ['cursor', 'Pass alone to continue a previous read.'],
+  ])
+  assert.equal(finder.description, 'Find sessions by content or list recent sessions.')
+  assert.deepEqual(Object.entries(finder.parameters.properties).map(([name, schema]) => [name, schema.description]), [
+    ['query', 'Search terms. Omit to list recent sessions.'], ['cursor', 'Pass alone to continue a previous search.'],
   ])
   assert.deepEqual(tool.parameters.required, [])
   assert.equal(tool.parameters.additionalProperties, false)
   await assert.rejects(tool.execute({ session_id: id, cursor: 'bad' }, { signal }), /Invalid cursor/)
+  await assert.rejects(tool.execute({}, { signal }), /No current session. Provide session_id./)
   assert.equal(observations, 0)
   const value = await tool.execute({ session_id: id }, { signal })
   assert.equal(records(value)[0].text, 'hello')
@@ -310,5 +320,28 @@ test('registers the approved tool copy, observes without a projection, and dispo
   assert.equal(disposed, 3)
   for (const dispose of cleanup) dispose()
   assert.equal(section, null)
-  assert.equal(unregistered, true)
+  assert.equal(tools.size, 0)
+})
+
+test('defaults to the calling agent, cuts before the current call and follows the original session cursor', async () => {
+  const events = [...turnFixture(), call(20, 4, 2, 'root', 'run_code', 'self probe')]
+  const exec = { signal: new AbortController().signal, agent: { id }, rootCallId: 'root', callId: 'nested' }
+  let read
+  apply({
+    effect(start) { start() }, systemPrompt: { section() {} },
+    tools: { register(tool) { if (tool.name === 'read_session') read = args => tool.execute(args, exec) } },
+    sessionQuery: { async observeSession(target) {
+      return { events: target === id ? events : [...turnFixture(), user(20, 'other')], [Symbol.dispose]() {} }
+    } },
+  })
+  const first = await read({})
+  assert.equal(first.session_id, id)
+  assert.deepEqual(records(await read({ query: 'probe' })), [])
+  assert.equal(records(await read({ seq: 1 }))[0].text, 'older question')
+  await assert.rejects(read({ seq: 20 }), /No readable/)
+  const other = await read({ session_id: 'other' })
+  assert.equal((await read({ cursor: other.cursor })).session_id, 'other')
+  events.push(result(21, 4, 2, 'root', 'done'), user(22, 'later'))
+  assert.deepEqual(records(await read({ cursor: first.cursor })).map(r => r.seq), [19])
+  assert.equal((await read({ session_id: 'current' })).session_id, 'current')
 })

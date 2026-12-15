@@ -13,12 +13,19 @@ const CURSOR_ERROR = 'Invalid cursor. Pass a returned cursor alone or start a ne
 const isOffset = value => Number.isSafeInteger(value) && value >= 0
 const isQuery = value => typeof value === 'string' && value.length <= 256 && value.trim() === value && value.length > 0
 
-export function parseRequest({ session_id: id, query, seq, cursor }) {
+export function normalizeQuery(query) {
   if (typeof query === 'string') query = query.trim() || undefined
   if (query !== undefined && !isQuery(query)) throw new Error('Invalid query. Use at most 256 characters.')
+  return query
+}
+
+export function parseRequest({ session_id: id, query, seq, cursor }, currentId) {
+  query = normalizeQuery(query)
   if (seq !== undefined && !isOffset(seq)) throw new Error('Invalid seq.')
   if (query !== undefined && seq !== undefined) throw new Error('Use query or seq for a lookup.')
   if (cursor === undefined || cursor === '') {
+    if (id === undefined) id = currentId
+    if (id === undefined) throw new Error('No current session. Provide session_id.')
     if (typeof id !== 'string' || !SESSION_ID.test(id)) throw new Error('Invalid session_id.')
     if (query !== undefined) return { id, view: 'search', target: query }
     if (seq !== undefined) return { id, view: 'inspect', target: seq }
@@ -61,7 +68,7 @@ function toolKey(turn, step, callId) {
   return JSON.stringify([turn, step, callId])
 }
 
-function collectTurns(events, end) {
+function collectTurns(events, end, start = 0) {
   const turns = []
   const outstanding = new Map()
   let current
@@ -71,7 +78,7 @@ function collectTurns(events, end) {
     return current
   }
 
-  for (let index = 0; index < end; index++) {
+  for (let index = start; index < end; index++) {
     const { type, seq, time, surfaceOp, data } = events[index]
     if (type === 'turn/start') {
       open(events[index], data.turn)
@@ -143,6 +150,8 @@ function* spread(items) {
   }
 }
 
+const isReader = record => record.name === 'read_session' || record.name === 'find_sessions'
+
 function overviewOrder(turns) {
   const users = [], replies = [], handoffs = [], corrections = [], messages = [], tools = [], outcomes = []
   for (const group of turns) {
@@ -150,6 +159,7 @@ function overviewOrder(turns) {
     for (const record of group.records) {
       const item = { group, record }
       if (record.type === 'tool') {
+        if (isReader(record)) continue
         tools.push(item)
         if (record.result) outcome = item
         continue
@@ -170,40 +180,41 @@ function overviewOrder(turns) {
   ].filter(Boolean))]
 }
 
-function searchOrder(turns, terms) {
+function searchOrder(turns, terms, discovery = false) {
   const hits = []
   for (const group of turns) {
     let previous, user
     let pending = []
     for (const record of group.records) {
+      // Reader results quote other sessions. Only surface these calls by exact tool name or seq.
+      if (isReader(record) && (discovery || !terms.some(term => term.exec(record.name)?.[0].length === record.name.length))) continue
       const item = { group, record }
       const isMessage = record.type !== 'tool'
       if (isMessage) {
         for (const hit of pending) hit.nearby.push(item)
         pending = []
       }
-      let coverage = 0, direct = 0, exact = 0
+      const matched = []
+      let direct = 0, exact = 0
       for (const term of terms) {
         if (record.name && term.exec(record.name)?.[0].length === record.name.length) exact++
         if (isMessage ? term.test(record.text) :
           (record.name && term.test(record.name)) || (record.call && term.test(record.call.arguments))) {
           direct++
         } else if (!record.result || !term.test(record.result.text)) continue
-        coverage++
+        matched.push(term)
       }
-      if (coverage) {
-        // An archive quoted by another reader is evidence from that tool, not
-        // an invocation in this session. Keep it accessible after direct sources.
-        const source = isMessage ? 2 : record.name === 'read_session' ? 0 : 1
-        const hit = { ...item, coverage, direct, exact, source, nearby: [user, previous].filter(Boolean) }
+      if (matched.length) {
+        const source = isMessage ? 2 : 1
+        const hit = { ...item, matched, direct, exact, source, nearby: [user, previous].filter(Boolean) }
         hits.push(hit)
-        pending.push(hit)
+        if (!discovery) pending.push(hit)
       }
       if (isMessage) previous = item
       if (record.type === 'user') user = item
     }
   }
-  return hits.sort((a, b) => b.coverage - a.coverage || b.exact - a.exact ||
+  return hits.sort((a, b) => b.matched.length - a.matched.length || b.exact - a.exact ||
     b.direct - a.direct || b.source - a.source || a.record.seq - b.record.seq)
 }
 
@@ -226,6 +237,33 @@ function previewPart(key, text, terms, limit) {
   let start = match ? Math.max(0, Math.min(match.index - 160, text.length - limit)) : 0
   if (!isCharacterBoundary(text, start)) start++
   return textPart(key, text, start, limit)
+}
+
+function sessionExcerpt({ record, group, matched }) {
+  const excerpt = (text, limit) => {
+    const part = previewPart('text', text, matched, limit)
+    return (part.text_range?.start ? '…' : '') + part.text +
+      (part.text_range && part.text_range.end < text.length ? '…' : '')
+  }
+  if (record.type !== 'tool') return { seq: record.seq, source: record.type, text: excerpt(record.text, 480) }
+  const status = record.status ?? (group.state === 'open' ? 'pending' : 'no_result')
+  const source = `${textPart('name', record.name || 'tool', 0, 128).name} [${status}]`
+  const fields = [record.call?.arguments, record.result?.text].filter(Boolean)
+  return { seq: record.seq, source, text: fields.map(text => excerpt(text, 280)).join(' → ') }
+}
+
+// The query must be covered by readable records, not by a private index snippet.
+export function matchSession({ events, inheritedEventCount = 0 }, query) {
+  const terms = searchTerms(query)
+  const turns = collectTurns(events, events.length, inheritedEventCount)
+  const missing = new Set(terms)
+  const matches = []
+  for (const hit of searchOrder(turns, terms, true)) {
+    if (!hit.matched.some(term => missing.has(term))) continue
+    if (matches.length < 3) matches.push(sessionExcerpt(hit))
+    for (const term of hit.matched) missing.delete(term)
+    if (!missing.size) return matches
+  }
 }
 
 function renderRecord(record, group, part) {
@@ -262,7 +300,7 @@ function field(holder, key) {
   return label + (holder[key] ?? '') + omitted
 }
 
-export function renderPage(page) {
+export function renderPage(page, current = false) {
   const lines = [ARCHIVE_PREFIX + `${page.session_id} · ${page.view}`]
   if (!page.turns.length) lines.push(page.view === 'search' ? 'No matches.' : 'No readable records.')
   let excerpt = false
@@ -281,7 +319,7 @@ export function renderPage(page) {
       }
     }
   }
-  if (excerpt && page.view !== 'inspect') lines.push('For the full record, pass session_id and seq.')
+  if (excerpt && page.view !== 'inspect') lines.push(`For the full record, pass ${current ? 'seq' : 'session_id and seq'}.`)
   if (page.cursor) lines.push(`More ${page.view === 'inspect' ? 'text' : 'records'} · cursor: ${page.cursor}`)
   return lines.join('\n')
 }
@@ -373,8 +411,10 @@ function readOverview(turns, request, end) {
   return response(request, page, cursor)
 }
 
-export function readPage(events, request) {
-  const end = request.end ?? events.length
+export function readPage(events, request, activeCallId) {
+  const ownCall = activeCallId && request.end === undefined
+    ? events.findLastIndex(e => e.type === 'tool/call' && e.data.callId === activeCallId) : -1
+  const end = request.end ?? (ownCall < 0 ? events.length : ownCall)
   if (end > events.length) throw new Error(CURSOR_ERROR)
   const turns = collectTurns(events, end)
   if (request.view === 'inspect') return inspectTurn(turns, request, end)
